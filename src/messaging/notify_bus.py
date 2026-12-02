@@ -407,8 +407,9 @@ class NotifyConsumer:
             channel.close_callbacks.add(lambda *_a, **_k: lost.set())
         await channel.set_qos(prefetch_count=1)
         self._exchange = await channel.get_exchange(self.exchange_name, ensure=False)
-        queue = await channel.declare_queue(QUEUE, durable=True)
-        await queue.bind(self._exchange, routing_key=BIND_KEY)
+        # get_queue(ensure=False): у vasya-bot нет configure на очередь
+        # (права '^$' / '^notify$' / '^notify\.vasya$'), declare/bind дадут ACCESS_REFUSED.
+        queue = await channel.get_queue(QUEUE, ensure=False)
         logger.info("notify bus connected, queue=%s bind=%s", QUEUE, BIND_KEY)
 
         consume_task = asyncio.create_task(self._consume_queue(queue), name="notify-consume")
