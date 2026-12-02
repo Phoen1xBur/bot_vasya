@@ -154,20 +154,22 @@ async def _handle_game_finished(payload: dict) -> None:
 
 
 async def start_notify_consumer() -> None:
-    """Внешняя шина уведомлений (любой сервис -> Telegram). Не мешает боту."""
-    try:
-        from redis import asyncio as aredis
+    """Внешняя шина уведомлений (любой сервис -> Telegram). Не мешает боту.
 
-        from messaging.notify_bus import NotifyConsumer
+    Если потребитель упал, перезапускаем его; иначе после обрыва брокера
+    задача молча умирала, и очередь notify.vasya оставалась без consumer.
+    """
+    from redis import asyncio as aredis
 
-        consumer = NotifyConsumer(
-            bot, settings, lambda: aredis.Redis(**settings.REDIS_CREDENTIALS)
-        )
-        await consumer.run()
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.exception("notify bus: потребитель остановлен")
+    from messaging.notify_bus import NotifyConsumer, supervise_notify_loop
+
+    consumer = NotifyConsumer(
+        bot, settings, lambda: aredis.Redis(**settings.REDIS_CREDENTIALS)
+    )
+    if not consumer.url:
+        logger.info("NOTIFY_AMQP_URL не задан — внешняя шина отключена")
+        return
+    await supervise_notify_loop(consumer.run)
 
 
 async def on_startup() -> None:
@@ -180,10 +182,11 @@ async def on_startup() -> None:
     finally:
         notify_task.cancel()
         bus_task.cancel()
-        try:
-            await bus_task
-        except asyncio.CancelledError:
-            pass
+        for task in (notify_task, bus_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         from messaging.rabbitmq import ensure_bus
 
         bus = await ensure_bus()

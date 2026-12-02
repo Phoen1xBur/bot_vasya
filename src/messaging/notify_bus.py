@@ -49,6 +49,7 @@ from aiogram.exceptions import (
 logger = logging.getLogger("notify_bus")
 
 QUEUE = "notify.vasya"
+BIND_KEY = "send.#"
 LEVEL_ICON = {"info": "ℹ️", "warn": "⚠️", "error": "🚨"}
 UNREACHABLE_MARKERS = ("chat not found", "user is deactivated", "peer_id_invalid", "bot was blocked")
 MAX_ATTEMPTS = 3
@@ -368,42 +369,152 @@ class NotifyConsumer:
             })
 
     # ---------- Подключение ----------
+    async def _consume_queue(self, queue: Any) -> None:
+        async with queue.iterator() as it:
+            async for message in it:
+                # requeue=False: при падении сообщение не зацикливается
+                async with message.process(requeue=False, ignore_processed=True):
+                    try:
+                        await self.handle(
+                            message.routing_key or "",
+                            message.body,
+                            message.correlation_id,
+                            message.reply_to,
+                        )
+                    except Exception:
+                        logger.exception("notify: ошибка обработки, сообщение отброшено")
+
+    async def _run_connected(self, conn: Any) -> None:
+        """Объявить очередь/консьюмер и читать, пока живы канал или соединение."""
+        lost = asyncio.Event()
+
+        def _on_close(_sender: Any = None, exc: BaseException | None = None, **_: Any) -> None:
+            if lost.is_set():
+                return
+            if exc is not None:
+                logger.warning(
+                    "notify bus connection closed (%s: %s)",
+                    type(exc).__name__,
+                    exc,
+                )
+            else:
+                logger.warning("notify bus connection closed")
+            lost.set()
+
+        conn.close_callbacks.add(_on_close)
+        channel = await conn.channel()
+        if hasattr(channel, "close_callbacks"):
+            channel.close_callbacks.add(lambda *_a, **_k: lost.set())
+        await channel.set_qos(prefetch_count=1)
+        self._exchange = await channel.get_exchange(self.exchange_name, ensure=False)
+        queue = await channel.declare_queue(QUEUE, durable=True)
+        await queue.bind(self._exchange, routing_key=BIND_KEY)
+        logger.info("notify bus connected, queue=%s bind=%s", QUEUE, BIND_KEY)
+
+        consume_task = asyncio.create_task(self._consume_queue(queue), name="notify-consume")
+        lost_task = asyncio.create_task(lost.wait(), name="notify-conn-lost")
+        try:
+            done, _pending = await asyncio.wait(
+                {consume_task, lost_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if consume_task in done:
+                exc = consume_task.exception() if not consume_task.cancelled() else None
+                if exc is not None:
+                    raise exc
+                if not lost.is_set():
+                    logger.warning("notify bus consumer iterator ended")
+        finally:
+            for task in (consume_task, lost_task):
+                if not task.done():
+                    task.cancel()
+            for task in (consume_task, lost_task):
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
     async def run(self) -> None:
         if not self.url:
             logger.info("NOTIFY_AMQP_URL не задан — внешняя шина отключена")
             return
         import aio_pika
+        from aio_pika.exceptions import AMQPChannelError, AMQPConnectionError, ChannelInvalidStateError
 
         backoff = 5
+        attempt = 0
         while True:
             conn = None
+            attempt += 1
             try:
+                logger.info("notify bus connecting (attempt %s)", attempt)
+                # Новое соединение на каждую попытку: внутренний reconnect
+                # connect_robust не восстанавливает queue.iterator(), и цикл
+                # раньше зависал в мёртвом iterator (0 consumers).
                 conn = await aio_pika.connect_robust(self.url, timeout=15)
-                channel = await conn.channel()
-                await channel.set_qos(prefetch_count=1)
-                self._exchange = await channel.get_exchange(self.exchange_name, ensure=False)
-                queue = await channel.get_queue(QUEUE, ensure=False)
-                logger.info("notify bus connected, queue=%s", QUEUE)
+                await self._run_connected(conn)
                 backoff = 5
-                async with queue.iterator() as it:
-                    async for message in it:
-                        # requeue=False: при падении сообщение не зацикливается
-                        async with message.process(requeue=False, ignore_processed=True):
-                            try:
-                                await self.handle(message.routing_key or "", message.body,
-                                                  message.correlation_id, message.reply_to)
-                            except Exception:
-                                logger.exception("notify: ошибка обработки, сообщение отброшено")
+                logger.warning(
+                    "notify bus session ended, reconnect in %ss (attempt %s)",
+                    backoff,
+                    attempt,
+                )
             except asyncio.CancelledError:
                 raise
-            except Exception as e:
-                logger.warning("notify bus недоступна (%s: %s), повтор через %ss", type(e).__name__, e, backoff)
+            except (
+                AMQPConnectionError,
+                AMQPChannelError,
+                ChannelInvalidStateError,
+                ConnectionError,
+                OSError,
+                TimeoutError,
+                asyncio.TimeoutError,
+            ) as e:
+                logger.warning(
+                    "notify bus unavailable (%s: %s), reconnect in %ss (attempt %s)",
+                    type(e).__name__,
+                    e,
+                    backoff,
+                    attempt,
+                )
             finally:
                 self._exchange = None
                 if conn is not None:
                     try:
                         await conn.close()
-                    except Exception:
+                    except (AMQPConnectionError, AMQPChannelError, OSError):
                         logger.debug("notify conn close failed", exc_info=True)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 300)
+
+
+async def supervise_notify_loop(
+    run_fn,
+    *,
+    initial_backoff: float = 5,
+    max_backoff: float = 300,
+    sleep_fn=asyncio.sleep,
+) -> None:
+    """Перезапускает run_fn, если он упал или неожиданно вернулся.
+
+    CancelledError пробрасывается (остановка бота). Пустой URL / штатный
+    выход без работы сюда лучше не передавать — иначе будет цикл.
+    """
+    backoff = initial_backoff
+    while True:
+        try:
+            await run_fn()
+            logger.warning("notify bus: run() returned, restart in %ss", backoff)
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError) as e:
+            logger.warning(
+                "notify bus: consumer stopped (%s: %s), restart in %ss",
+                type(e).__name__,
+                e,
+                backoff,
+            )
+        except Exception:
+            logger.exception("notify bus: consumer crashed, restart in %ss", backoff)
+        await sleep_fn(backoff)
+        backoff = min(backoff * 2, max_backoff)
